@@ -16,15 +16,13 @@ case "$OS" in
     Darwin)
         case "$ARCH" in
             arm64) ASSET="OrcaBridge-macOS-arm64.zip" ;;
-            x86_64) ASSET="OrcaBridge-macOS-x64.zip" ;;
-            *) die "unsupported macOS architecture: $ARCH" ;;
+            *) die "prebuilt macOS binaries are Apple Silicon only ($ARCH is not arm64); build from source with Blood" ;;
         esac
         ;;
     Linux)
         case "$ARCH" in
             x86_64|amd64) ASSET="OrcaBridge-linux-x64.tar.gz" ;;
-            aarch64|arm64) ASSET="OrcaBridge-linux-arm64.tar.gz" ;;
-            *) die "unsupported Linux architecture: $ARCH" ;;
+            *) die "prebuilt Linux binaries are x86-64 only ($ARCH is not supported yet); build from source with Blood" ;;
         esac
         ;;
     *) die "this installer supports macOS and Linux; use install.ps1 on Windows" ;;
