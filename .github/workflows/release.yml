@@ -67,6 +67,7 @@ jobs:
       - name: Test and package (macOS)
         if: runner.os == 'macOS'
         run: |
+          blood pkg fetch
           blood check
           blood test
           mkdir -p dist/OrcaBridge.app/Contents/MacOS
@@ -80,6 +81,7 @@ jobs:
       - name: Test and package (Linux)
         if: runner.os == 'Linux'
         run: |
+          blood pkg fetch
           blood check
           blood test
           mkdir -p dist/package
