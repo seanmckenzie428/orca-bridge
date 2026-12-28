@@ -1,0 +1,108 @@
+# Verification
+
+Date: 2026-12-27. Host: macOS 27.3 (arm64), OrcaSlicer 2.5.3, Blood 0.0.25.
+
+## Automated
+
+```text
+blood check      -> ok: check
+blood lint       -> exit 0 (two advice-only notes: 96-byte copyable Xf, one defensive clone)
+blood test       -> ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
+scripts/build-app.sh -> built dist/OrcaBridge.app (814 KiB binary)
+```
+
+The tests cover:
+
+- Real MakerWorld project fixture (`tests/fixtures/live_cat.3mf`, 20 parts, two filament
+  extruders): converted 3MF has no `project_settings.config`, `filament_settings_1.config`,
+  `slice_info.config` or `filament_sequence.json`; geometry and paint-bearing object files are
+  byte-identical to the input; plate/part metadata kept; print-only metadata (`locked`,
+  `filament_map_mode`, thumbnail references) removed.
+- Synthetic unpainted single-mesh 3MF with scale/translation: 134-byte binary STL, one triangle,
+  transformed vertices and unit normal verified component by component.
+- Mirrored transform: winding reversal verified.
+- Painted single mesh: stays a clean 3MF instead of losing paint in STL.
+- External object file through one component: composed transforms verified.
+- Multi-part project with `<plate>` metadata: parts and plate ids kept, project/plate files
+  dropped.
+- Support blocker subtype forces the 3MF path.
+- Deep-link parsing for `bambustudioopen://`, `bambustudio://open?file=`,
+  `bambustudio://open/?file=`, mixed-case schemes and `orcaslicer://`; URL and `name` hint
+  byte-exact; direct `https://` URLs accepted for diagnostics.
+- Malformed percent escape, HTTP, userinfo, non-default port, unknown host, unknown scheme and
+  empty payload all refused with the expected error.
+- Filename sanitisation (path traversal, forbidden characters, Unicode, 200-character names).
+- Stable request ids derived from path + name hint, not the changing signature.
+- Plain STL detection and error copy.
+
+## Real MakerWorld click (end to end)
+
+A logged-in browser profile was used to load a MakerWorld model page and activate the real
+**Open in Bambu Studio** button. The page performed its own `GET /api/v1/design-service/instance/1510261/f3mf`
+request and emitted a live signed `bambustudioopen://` link. Opening that captured link through
+LaunchServices (`/usr/bin/open`) started the installed `OrcaBridge.app`:
+
+```text
+received kot_do_chleba.3mf (7ef900d5)
+cleaned 3342688 bytes as clean 3MF (multi-part/painted model, print presets removed)
+  -> ~/Library/Application Support/OrcaBridge/models/kot_do_chleba-7ef900d5.3mf
+opened in OrcaSlicer: ~/Library/Application Support/OrcaBridge/models/kot_do_chleba-7ef900d5.3mf
+```
+
+The complete handling took about 0.45 seconds. The app process exited on its own after opening.
+A second test with `launchctl setenv ORCA_BRIDGE_DRY_RUN 1` confirmed the installed app's event
+path after the final rebuild, and `pgrep` showed no leftover process.
+
+## OrcaSlicer sees identical geometry and no creator presets
+
+`OrcaSlicer --datadir <copy of user data> --info` on the original 3.34 MB MakerWorld project and
+on OrcaBridge's cleaned output:
+
+```text
+original / cleaned (identical)
+size_x = 47.289810  size_y = 78.768661  size_z = 3.000000
+number_of_facets = 106528
+manifold = yes
+number_of_parts  = 20
+volume = 6290.731934
+```
+
+The original project emitted this warning during the same load; the cleaned output emitted
+nothing:
+
+```text
+value "enabled" for ensure_vertical_shell_thickness is not valid, using "ensure_all" instead
+```
+
+`OrcaSlicer --export-settings -` showed why the original must not be opened directly:
+
+| File | Serialized settings | Embedded printer / process / filament ids |
+| --- | ---: | --- |
+| original MakerWorld 3MF | 56,215 bytes (782 keys) | `Bambu Lab A1 0.4 nozzle` / `0.20mm Standard @BBL A1` / `Bambu PLA Basic @BBL A1` |
+| OrcaBridge output | 27,414 bytes (738 keys) | none |
+
+Re-running the local `convert` command on the fixture produced bytes identical (`cmp`) to the
+file written by the background app during the real click.
+
+## STL path
+
+A synthetic 3MF containing one unpainted tetrahedron and a translation was converted through the
+installed binary (`convert`). OrcaSlicer `--info` on the 284-byte STL reported:
+
+```text
+size_x = 20.000000  size_y = 20.000000  size_z = 20.000000
+min_x = 50.000000   min_y = 60.000000   min_z = 0.000000
+number_of_facets = 4
+manifold = yes
+number_of_parts = 1
+volume = 1333.333252
+```
+
+## Deliberate OrcaSlicer behaviour
+
+With the user's `project_load_behaviour = ask_when_relevant`, opening the cleaned multi-part 3MF
+while another model is already on the plate makes OrcaSlicer 2.5.3 show its own **Drop project
+file** dialog with **Import geometry only** preselected. That dialog belongs to OrcaSlicer's
+"Ask when relevant" load policy. The cleaned archive contains no printer, filament or process
+preset, so accepting the default cannot replace the user's presets. Single-mesh profiles are
+delivered as STL and bypass that dialog.

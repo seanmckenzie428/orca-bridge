@@ -1,0 +1,6 @@
+# Build outputs
+/orca-bridge
+/dist/
+
+# Local logs
+*.log

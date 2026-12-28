@@ -1,0 +1,25 @@
+Package {
+    name: "orca_bridge"
+    version: "1.0.0"
+    entry: "orca_bridge.main"
+    toolchain: "0.0.25"
+    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["orca_bridge_*"]
+        macos: Link {
+            c_sources: ["macapp.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation", "CoreServices"]
+        }
+        linux: Link {
+            c_sources: ["platform_unix.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["platform_win.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["user32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

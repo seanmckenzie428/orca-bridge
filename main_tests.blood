@@ -1,0 +1,50 @@
+namespace orca_bridge
+
+test "safe_stem strips extensions, traversal and forbidden characters" {
+    assert safe_stem("kot_do_chleba.3mf") == "kot_do_chleba"
+    assert safe_stem("Cat bread clip.STL") == "Cat bread clip"
+    assert safe_stem("../../etc/passwd.3mf") == "etc_passwd"
+    assert safe_stem("..\\evil:name?.3mf") == "evil_name"
+    assert safe_stem("...") == "MakerWorld model"
+    assert safe_stem("") == "MakerWorld model"
+}
+
+test "safe_stem preserves unicode names without trapping" {
+    assert safe_stem("猫 パン clip.3mf") == "猫 パン clip"
+    assert safe_stem("Bügelbügel.3mf") == "Bügelbügel"
+}
+
+test "safe_stem bounds very long names at a UTF-8 boundary" {
+    let long = ""
+    for _ in 0..200u64 {
+        long.push("é")
+    }
+    let got = safe_stem(long)
+    assert got.len() <= 72u64
+    assert std.text.is_char_boundary(got, got.len())
+    assert std.text.is_ascii("x") && !std.text.is_ascii(got)
+}
+
+test "request ids are stable hex and differ by model" {
+    let a = Request { url: "https://makerworld.bblmw.com/makerworld/model/USx/1/instance/abc.3mf?exp=1&key=one", name: "clip.3mf" }
+    let b = Request { url: "https://makerworld.bblmw.com/makerworld/model/USx/1/instance/abc.3mf?exp=2&key=two", name: "clip.3mf" }
+    let c = Request { url: "https://makerworld.bblmw.com/makerworld/model/USx/2/instance/def.3mf?exp=1&key=one", name: "clip.3mf" }
+    assert request_id(a) == request_id(b)
+    assert request_id(a) != request_id(c)
+    assert request_id(a).len() == 8u64
+}
+
+test "plain STL detection accepts binary and text STL, rejects 3MF and junk" {
+    let bin = Vec.filled<u8>(134u64, 0u8)
+    bin.items.set(80u64, 1u8)
+    assert is_plain_stl(bin)
+    assert is_plain_stl(std.bytes.of_str("solid cube\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\n"))
+    assert !is_plain_stl(std.bytes.of_str("solid notreally\nhello\n"))
+    assert !is_plain_stl(std.bytes.of_str("PK\x03\x04rest"))
+    assert !is_plain_stl(std.bytes.of_str(""))
+}
+
+test "error text is readable" {
+    assert error_text(BridgeError.Convert { detail: "NoModel" }).contains("NoModel")
+    assert error_text(BridgeError.NoOrca { detail: "missing Orca" }).contains("missing Orca")
+}

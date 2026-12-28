@@ -1,0 +1,669 @@
+namespace orca_bridge
+
+// OrcaBridge: turn MakerWorld's "Open in Bambu Studio" one-click into a clean import in
+// OrcaSlicer. Registered as the system handler for bambustudio:// and bambustudioopen://
+// (macOS app bundle, Linux .desktop MIME handler, Windows registry URL protocol).
+
+extern service App {
+    fn run() -> i32 = "orca_bridge_run_app"
+    fn alert(message: [u8]) = "orca_bridge_alert"
+    fn claim(bundle_id: [u8]) -> i32 = "orca_bridge_claim"
+}
+
+@derive(Show, Eq)
+pub enum BridgeError {
+    Link { detail: str },
+    Download { detail: str },
+    Convert { detail: str },
+    Io { what: str, detail: str },
+    NoOrca { detail: str },
+    Launch { detail: str },
+    Usage { detail: str },
+}
+
+// ---- Environment and small helpers ---------------------------------------------------
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if v.is_empty() { fallback } else { v }
+    } else {
+        fallback
+    }
+}
+
+// std.os.target_os(): 0 = Linux/other Unix, 1 = macOS, 2 = Windows.
+fn is_macos() -> bool {
+    std.os.target_os() == 1u8
+}
+
+fn is_windows() -> bool {
+    std.os.target_os() == 2u8
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    if is_windows() {
+        env_or("USERPROFILE", env_or("HOME", "."))
+    } else {
+        env_or("HOME", ".")
+    }
+}
+
+fn bridge_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ORCA_BRIDGE_HOME") is .Some(v) {
+        if !v.is_empty() { v } else { default_home() }
+    } else {
+        default_home()
+    }
+}
+
+fn default_home() -> str needs { std.sys.Env } {
+    let h = home_dir()
+    if is_macos() {
+        std.path.join(h, "Library/Application Support/OrcaBridge")
+    } else if is_windows() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(v) {
+            if !v.is_empty() { std.path.join(v, "OrcaBridge") } else { std.path.join(h, "AppData/Local/OrcaBridge") }
+        } else {
+            std.path.join(h, "AppData/Local/OrcaBridge")
+        }
+    } else if std.sys.Env.var("XDG_DATA_HOME") is .Some(v) {
+        if !v.is_empty() { std.path.join(v, "orca-bridge") } else { std.path.join(h, ".local/share/orca-bridge") }
+    } else {
+        std.path.join(h, ".local/share/orca-bridge")
+    }
+}
+
+fn log_file() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ORCA_BRIDGE_LOG") is .Some(v) {
+        if !v.is_empty() { v } else { default_log() }
+    } else {
+        default_log()
+    }
+}
+
+fn default_log() -> str needs { std.sys.Env } {
+    let h = home_dir()
+    if is_macos() {
+        std.path.join(h, "Library/Logs/OrcaBridge.log")
+    } else if is_windows() {
+        std.path.join(default_home(), "OrcaBridge.log")
+    } else if std.sys.Env.var("XDG_STATE_HOME") is .Some(v) {
+        if !v.is_empty() { std.path.join(std.path.join(v, "orca-bridge"), "orca-bridge.log") } else { std.path.join(h, ".local/state/orca-bridge/orca-bridge.log") }
+    } else {
+        std.path.join(h, ".local/state/orca-bridge/orca-bridge.log")
+    }
+}
+
+fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+fn now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+fn short(s: str, max: u64) -> str {
+    if s.len() <= max {
+        s.clone()
+    } else {
+        let cut = std.text.floor_char_boundary(s, max)
+        s[0u64..cut].clone()
+    }
+}
+
+/// Append one diagnostic line. Logging is best-effort and never breaks the open flow.
+fn log_line(message: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = log_file()
+    let written = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let line = "${now_ms()} $message\n"
+        std.sys.Fs.write_all(fd, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+}
+
+fn ensure_dir(path: str, what: str) -> () needs { std.sys.Fs } fails { BridgeError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        e => fail BridgeError.Io { what: what.clone(), detail: "$e" },
+    }
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let removed = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = removed
+}
+
+fn write_file(path: str, bytes: [u8], what: str) -> () needs { std.sys.Fs } fails { BridgeError } {
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        e => fail BridgeError.Io { what: what.clone(), detail: "$e" },
+    }
+}
+
+fn read_file(path: str, what: str) -> Vec<u8> needs { std.sys.Fs } fails { BridgeError } {
+    try { std.sys.Fs.read(path)? } catch {
+        e => fail BridgeError.Io { what: what.clone(), detail: "$e" },
+    }
+}
+
+// ---- Filenames and URL identity ------------------------------------------------------
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+fn hex8(v: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for shift in 0..8u64 {
+        let rsh = ((7u64 - shift) * 4u64).to_u32()
+        let n: u32 = (v >> rsh) & 0xfu32
+        out.push_byte(hex_nibble(n.to_u8()))
+    }
+    out.into_str() ?? ""
+}
+
+/// Stable short id for a signed URL. The signature changes on every click, so hash only the
+/// identity part (path) plus the model name hint.
+fn request_id(req: Request) -> str {
+    let path = if req.url.contains("?") {
+        let q = req.url.find("?") ?? req.url.len()
+        req.url[0u64..q].clone()
+    } else {
+        req.url.clone()
+    }
+    let h: u64 = 14695981039346656037u64
+    for b in std.bytes.of_str(path) {
+        h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    for b in std.bytes.of_str(req.name) {
+        h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    hex8((h & 0xffff_ffffu64).to_u32())
+}
+
+fn stem_without_ext(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".3mf") || lower.ends_with(".stl") {
+        name[0u64..name.len() - 4u64].clone()
+    } else {
+        name.clone()
+    }
+}
+
+/// A filename stem safe for every macOS filesystem and free of path separators.
+pub fn safe_stem(name: str) -> str {
+    let base = stem_without_ext(name)
+    // Bytes, not str.push_byte: non-ASCII filename bytes belong to valid multi-byte UTF-8
+    // sequences and must pass through untouched. Only forbidden ASCII bytes become '_'.
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    for b in std.bytes.of_str(base) {
+        let allowed = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == ' '
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '('
+            || b == ')'
+            || b == '['
+            || b == ']'
+            || b == '+'
+            || b == '&'
+            || b == '\''
+            || b >= 0x80u8
+        if allowed {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let cleaned = out.into_str_lossy()
+    let trimmed = cleaned.trim_bytes { b => b == '.' || b == ' ' || b == '_' }
+    if trimmed.is_empty() {
+        "MakerWorld model"
+    } else {
+        let cut = std.text.floor_char_boundary(trimmed, 72u64)
+        trimmed[0u64..cut].trim_bytes { b => b == '.' || b == ' ' }.clone()
+    }
+}
+
+// ---- Download and launch -------------------------------------------------------------
+
+fn find_curl() -> str needs { std.sys.Env, std.sys.Fs } fails { BridgeError } {
+    if std.sys.Env.var("ORCA_BRIDGE_CURL") is .Some(v) {
+        if !v.is_empty() {
+            if exists_quiet(v) { return v }
+            fail BridgeError.Download { detail: "ORCA_BRIDGE_CURL does not exist: $v" }
+        }
+    }
+    if is_windows() {
+        let root = env_or("SystemRoot", "C:\\Windows")
+        let bundled = std.path.join(root, "System32/curl.exe")
+        if exists_quiet(bundled) { return bundled }
+    }
+    let candidates: [str; 4] = [
+        "/usr/bin/curl",
+        "/usr/local/bin/curl",
+        "/opt/homebrew/bin/curl",
+        "/opt/local/bin/curl",
+    ]
+    for c in move candidates {
+        if exists_quiet(c) { return c }
+    }
+    let on_path = std.sys.which("curl", .BinaryOnly)
+    if on_path is .Some(p) { return p }
+    fail BridgeError.Download { detail: "curl was not found; install curl or set ORCA_BRIDGE_CURL to its full path" }
+}
+
+fn fetch(url: str, dest: str) -> () needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { BridgeError } {
+    let curl = find_curl()?
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "--fail")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--location")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "5")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "150")
+    std.sys.arg(mut cmd, "--user-agent")
+    std.sys.arg(mut cmd, "OrcaBridge/1.0")
+    std.sys.arg(mut cmd, "--output")
+    std.sys.arg(mut cmd, dest)
+    std.sys.arg(mut cmd, url)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail BridgeError.Download { detail: "could not start curl" },
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        let why = short(out.stderr.trim(), 280u64)
+        if why.is_empty() {
+            fail BridgeError.Download { detail: "curl could not download the MakerWorld file" }
+        } else {
+            fail BridgeError.Download { detail: why }
+        }
+    }
+}
+
+fn first_existing(move candidates: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for c in move candidates {
+        if exists_quiet(c) { return .Some(c) }
+    }
+    .None
+}
+
+fn find_orca() -> str needs { std.sys.Env, std.sys.Fs } fails { BridgeError } {
+    if std.sys.Env.var("ORCA_BRIDGE_ORCA_APP") is .Some(v) {
+        if !v.is_empty() {
+            if exists_quiet(v) { return v }
+            fail BridgeError.NoOrca { detail: "ORCA_BRIDGE_ORCA_APP does not exist: $v" }
+        }
+    }
+    let h = home_dir()
+    let candidates: Vec<str> = Vec.new()
+    if is_macos() {
+        candidates.push("/Applications/OrcaSlicer.app".clone())
+        candidates.push(std.path.join(h, "Applications/OrcaSlicer.app"))
+    } else if is_windows() {
+        let pf = env_or("ProgramFiles", "C:\\Program Files")
+        let local = env_or("LOCALAPPDATA", std.path.join(h, "AppData/Local"))
+        let dirs: [str; 2] = [std.path.join(pf, "OrcaSlicer"), std.path.join(local, "Programs/OrcaSlicer")]
+        for d in dirs {
+            candidates.push(std.path.join(d, "orca-slicer.exe"))
+            candidates.push(std.path.join(d, "OrcaSlicer.exe"))
+            candidates.push(std.path.join(d, "bin/orca-slicer.exe"))
+        }
+    } else {
+        if std.sys.which("orca-slicer", .BinaryOnly) is .Some(p) {
+            candidates.push(p)
+        }
+        candidates.push("/usr/bin/orca-slicer".clone())
+        candidates.push("/usr/local/bin/orca-slicer".clone())
+        candidates.push("/opt/orca-slicer/bin/orca-slicer".clone())
+        candidates.push("/opt/OrcaSlicer/bin/orca-slicer".clone())
+        candidates.push("/var/lib/flatpak/exports/bin/io.github.orcaslicer.OrcaSlicer".clone())
+    }
+    if first_existing(move candidates) is .Some(found) {
+        return found
+    }
+    if is_macos() {
+        fail BridgeError.NoOrca { detail: "OrcaSlicer.app was not found in /Applications or ~/Applications. Install OrcaSlicer or set ORCA_BRIDGE_ORCA_APP to its .app path." }
+    }
+    if is_windows() {
+        fail BridgeError.NoOrca { detail: "orca-slicer.exe was not found under Program Files or LocalAppData. Install OrcaSlicer or set ORCA_BRIDGE_ORCA_APP to the .exe path." }
+    }
+    fail BridgeError.NoOrca { detail: "orca-slicer was not found on PATH or in common install folders. Install OrcaSlicer or set ORCA_BRIDGE_ORCA_APP to the executable path." }
+}
+
+fn status_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+fn open_in_orca(path: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BridgeError } {
+    let app = find_orca()?
+    if is_macos() {
+        let cmd = std.sys.command("/usr/bin/open")
+        std.sys.arg(mut cmd, "-a")
+        std.sys.arg(mut cmd, app)
+        std.sys.arg(mut cmd, path)
+        let out = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { .. } => fail BridgeError.Launch { detail: "could not start /usr/bin/open" },
+        }
+        if !status_ok(out.status) {
+            let why = short(out.stderr.trim(), 280u64)
+            if why.is_empty() {
+                fail BridgeError.Launch { detail: "/usr/bin/open could not launch OrcaSlicer" }
+            }
+            fail BridgeError.Launch { detail: why }
+        }
+        return
+    }
+    if is_windows() {
+        // `start` returns immediately; the empty quoted argument is the window title.
+        let comspec = env_or("ComSpec", "cmd.exe")
+        let raw = "start \"\" \"${app}\" \"${path}\""
+        let cmd = std.sys.Command.win_shell(comspec, raw)
+        let out = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { .. } => fail BridgeError.Launch { detail: "could not start cmd.exe to launch OrcaSlicer" },
+        }
+        if !status_ok(out.status) {
+            let why = short(out.stderr.trim(), 280u64)
+            if why.is_empty() {
+                fail BridgeError.Launch { detail: "Windows could not launch OrcaSlicer" }
+            }
+            fail BridgeError.Launch { detail: why }
+        }
+        return
+    }
+    // Background the GUI process from a fixed /bin/sh script; $1/$2 are positional arguments,
+    // never interpolated into the script text, so spaces or shell metacharacters are harmless.
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "\"$1\" \"$2\" >/dev/null 2>&1 &")
+    std.sys.arg(mut cmd, "orca-bridge")
+    std.sys.arg(mut cmd, app)
+    std.sys.arg(mut cmd, path)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail BridgeError.Launch { detail: "could not start /bin/sh to launch OrcaSlicer" },
+    }
+    if !status_ok(out.status) {
+        fail BridgeError.Launch { detail: "could not launch OrcaSlicer" }
+    }
+}
+
+fn is_plain_stl(data: [u8]) -> bool {
+    if data.len() >= 84u64 {
+        let n = std.bytes.load_u32_le(data, 80u64).to_u64()
+        let expected = 84u64 + n * 50u64
+        if expected == data.len() {
+            return true
+        }
+    }
+    if data.len() >= 15u64 {
+        let head_len = if data.len() < 512u64 { data.len() } else { 512u64 }
+        let head = std.text.from_utf8_slice(data[0u64..head_len]) ?? ""
+        let lower = std.text.ascii_lower_str(head)
+        if lower.starts_with("solid") && lower.contains("facet") && lower.contains("vertex") {
+            return true
+        }
+    }
+    false
+}
+
+// ---- The one-click flow --------------------------------------------------------------
+
+/// Fetch, clean and open one deep link. Returns the path of the cleaned model.
+pub fn handle_link(raw: str, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { BridgeError } {
+    let req = try { parse_link(raw)? } catch {
+        e => fail BridgeError.Link { detail: "$e" },
+    }
+    let id = request_id(req)
+    let home = bridge_home()
+    let models_dir = std.path.join(home, "models")
+    let tmp_dir = std.path.join(home, "tmp")
+    ensure_dir(models_dir, "create models folder")?
+    ensure_dir(tmp_dir, "create temporary folder")?
+    let raw_path = std.path.join(tmp_dir, "${id}.download")
+    defer remove_quiet(raw_path.clone())
+    log_line("received ${req.name} ($id)")
+
+    fetch(req.url, raw_path)?
+    let data = read_file(raw_path, "read downloaded model")?
+    if data.is_empty() {
+        fail BridgeError.Download { detail: "MakerWorld returned an empty file" }
+    }
+
+    let out_data: Vec<u8> = Vec.new()
+    let ext = ""
+    let kind = ""
+    let detail = ""
+    if is_plain_stl(data) {
+        out_data = data
+        ext = "stl"
+        kind = "STL"
+        detail = "downloaded STL"
+    } else {
+        let converted = try { convert_3mf(data)? } catch {
+            e => fail BridgeError.Convert { detail: "$e" },
+        }
+        out_data = converted.data
+        ext = converted.ext
+        kind = if converted.kind is .Stl { "STL" } else { "clean 3MF" }
+        detail = if converted.kind is .Stl { "single mesh converted to STL" } else { "multi-part/painted model, print presets removed" }
+    }
+
+    let file_name = "${safe_stem(req.name)}-${id}.${ext}"
+    let out_path = std.path.join(models_dir, file_name)
+    write_file(out_path, out_data, "write cleaned model")?
+    log_line("cleaned ${out_data.len()} bytes as $kind ($detail) -> $out_path")
+    if dry_run {
+        log_line("dry run: not launching OrcaSlicer")
+    } else {
+        open_in_orca(out_path)?
+        log_line("opened in OrcaSlicer: $out_path")
+    }
+    out_path
+}
+
+fn error_text(move e: BridgeError) -> str {
+    match e {
+        .Link { detail } => "The link from the browser was not a valid MakerWorld link: $detail",
+        .Download { detail } => "Could not download the model from MakerWorld: $detail",
+        .Convert { detail } => "The downloaded file could not be cleaned for OrcaSlicer: $detail",
+        .Io { what, detail } => "Could not $what: $detail",
+        .NoOrca { detail } => detail,
+        .Launch { detail } => "Could not open the cleaned model in OrcaSlicer: $detail",
+        .Usage { detail } => "Usage error: $detail",
+    }
+}
+
+// ---- Entry points --------------------------------------------------------------------
+
+@export("orca_bridge_on_url")
+pub fn on_url(url_bytes: [u8]) {
+    provide { std.sys.Host, App } {
+        let raw = std.text.from_utf8_slice(url_bytes) ?? ""
+        let dry = env_or("ORCA_BRIDGE_DRY_RUN", "0") == "1"
+        try {
+            let path = handle_link(raw, dry)?
+            if dry { log_line("app dry run complete: $path") }
+        } catch {
+            e => {
+                let message = error_text(e)
+                log_line("ERROR: $message")
+                let where = log_file()
+                let shown = "OrcaBridge could not open this model.\n\n$message\n\nDetails were written to $where"
+                App.alert(std.bytes.of_str(shown))
+            }
+        }
+    }
+}
+
+fn run_convert_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: orca-bridge convert <input.3mf> <output-file>")
+        return 2u8
+    }
+    let input = args[1]
+    let output = args[2]
+    let result: str = try {
+        let data = read_file(input, "read input file")?
+        let bytes = if is_plain_stl(data) {
+            data
+        } else {
+            let converted = try { convert_3mf(data)? } catch {
+                e => fail BridgeError.Convert { detail: "$e" },
+            }
+            let kind = if converted.kind is .Stl { "stl" } else { "3mf" }
+            log_line("local convert -> $kind")
+            converted.data
+        }
+        write_file(output, bytes, "write output file")?
+        "ok ${bytes.len()}"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("${error_text(e)}")
+            "err"
+        }
+    }
+    if result.starts_with("ok ") {
+        std.sys.Stdio.write_out("wrote $output (${result[3u64..result.len()]})\n") ?? ()
+        0u8
+    } else {
+        1u8
+    }
+}
+
+fn run_handle_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dry = false
+    let raw = ""
+    for a in args[1..args.len()] {
+        if a == "--dry-run" || a == "--no-open" {
+            dry = true
+        } else if raw.is_empty() {
+            raw = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("usage: orca-bridge handle [--dry-run] <link-or-url>")
+            return 2u8
+        }
+    }
+    if raw.is_empty() {
+        std.sys.Stdio.eprintln("usage: orca-bridge handle [--dry-run] <link-or-url>")
+        return 2u8
+    }
+    try {
+        let path = handle_link(raw, dry)?
+        std.sys.Stdio.write_out("$path\n") ?? ()
+        0u8
+    } catch {
+        e => {
+            let message = error_text(e)
+            log_line("ERROR: $message")
+            std.sys.Stdio.eprintln("$message")
+            1u8
+        }
+    }
+}
+
+fn looks_like_link(s: str) -> bool {
+    let lower = std.text.ascii_lower_str(s)
+    lower.starts_with("bambustudio://")
+        || lower.starts_with("bambustudioopen://")
+        || lower.starts_with("orcaslicer://")
+        || lower.starts_with("bambusuite://")
+        || lower.starts_with("https://")
+}
+
+/// Browser URL-protocol invocation on Linux/Windows: `<exe> "<bambustudio://...>"`.
+fn run_url_arg(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, App } {
+    let dry = env_or("ORCA_BRIDGE_DRY_RUN", "0") == "1"
+    let raw = ""
+    for a in args {
+        if a == "--dry-run" || a == "--no-open" {
+            dry = true
+        } else if raw.is_empty() {
+            raw = a.clone()
+        }
+    }
+    if raw.is_empty() {
+        return 2u8
+    }
+    try {
+        let path = handle_link(raw, dry)?
+        std.sys.Stdio.write_out("$path\n") ?? ()
+        0u8
+    } catch {
+        e => {
+            let message = error_text(e)
+            log_line("ERROR: $message")
+            let where = log_file()
+            let shown = "OrcaBridge could not open this model.\n\n$message\n\nDetails were written to $where"
+            App.alert(std.bytes.of_str(shown))
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, App } {
+        let args = std.os.args()
+        if args.len() == 0u64 || args[0].starts_with("-psn") {
+            let _ = App.run()
+            return 0u8
+        }
+        let cmd = args[0]
+        if looks_like_link(cmd) {
+            return run_url_arg(args)
+        }
+        if cmd == "handle" {
+            return run_handle_cli(args)
+        }
+        if cmd == "convert" {
+            return run_convert_cli(args)
+        }
+        if cmd == "claim" {
+            let rc = App.claim(std.bytes.of_str("com.orcabridge.app"))
+            if rc == 0i32 {
+                std.sys.Stdio.write_out("claimed bambustudio:// and bambustudioopen:// for com.orcabridge.app\n") ?? ()
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("could not claim the URL schemes; re-register the app with lsregister and try again")
+            return 1u8
+        }
+        if cmd == "version" || cmd == "--version" {
+            std.sys.Stdio.write_out("OrcaBridge 1.0.0\n") ?? ()
+            return 0u8
+        }
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            std.sys.Stdio.write_out("OrcaBridge 1.0.0\n\n  orca-bridge <bambustudio link>            browser URL-handler entry\n  orca-bridge handle [--dry-run] <link>\n  orca-bridge convert <input.3mf> <output-file>\n  orca-bridge claim                         macOS LaunchServices claim\n  orca-bridge version\n") ?? ()
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("orca-bridge: unknown command '$cmd' (try: orca-bridge help)")
+        2u8
+    }
+}

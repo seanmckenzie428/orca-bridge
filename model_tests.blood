@@ -1,0 +1,202 @@
+namespace orca_bridge
+
+struct EntrySpec {
+    path: str,
+    data: str,
+}
+
+fn zip_of(entries: [EntrySpec]) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for e in entries {
+        zip.Archive.put(mut a, e.path, e.data, zip.Method.Stored)?
+    }
+    zip.Archive.to_bytes(a)
+}
+
+fn f32_at(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at))
+}
+
+fn archive_of(data: [u8]) -> zip.Archive fails { zip.Error } {
+    zip.Archive.from_bytes(data)?
+}
+
+test "real MakerWorld project becomes a clean 3MF without presets" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("tests/fixtures/live_cat.3mf")?
+        let out = convert_3mf(raw)?
+        assert out.kind == OutputKind.Clean3mf
+        assert out.ext == "3mf"
+        assert out.data.len() > 0u64
+        let arc = archive_of(out.data)?
+        assert zip.Archive.find(arc, "Metadata/project_settings.config") is .None
+        assert zip.Archive.find(arc, "Metadata/filament_settings_1.config") is .None
+        assert zip.Archive.find(arc, "Metadata/slice_info.config") is .None
+        assert zip.Archive.find(arc, "Metadata/filament_sequence.json") is .None
+        let settings = zip.Archive.bytes(arc, "Metadata/model_settings.config", zip.Options.default())?
+        let text = settings.to_str()?
+        assert text.contains("<plate>")
+        assert text.contains("plater_id")
+        assert text.contains("source_volume_id")
+        assert !text.contains("locked")
+        assert !text.contains("filament_map_mode")
+        assert !text.contains("thumbnail_file")
+        // Geometry and paint data must be preserved byte-for-byte.
+        let before = zip.Archive.from_bytes(raw)?
+        let root_before = zip.Archive.bytes(before, "3D/3dmodel.model", zip.Options.default())?
+        let root_after = zip.Archive.bytes(arc, "3D/3dmodel.model", zip.Options.default())?
+        assert root_before.view_of().eq(root_after.view_of())
+        let part_before = zip.Archive.bytes(before, "3D/Objects/object_1.model", zip.Options.default())?
+        let part_after = zip.Archive.bytes(arc, "3D/Objects/object_1.model", zip.Options.default())?
+        assert part_before.view_of().eq(part_after.view_of())
+        // No preset-bearing files may survive.
+        for e in zip.Archive.entries(arc) {
+            if e.path != "Metadata/model_settings.config" {
+                assert !drop_member(e.path)
+            }
+        }
+    }
+}
+
+fn triangle_xml(extra_tri_attr: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><object id=\"1\" type=\"model\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\" $extra_tri_attr/></triangles></mesh></object></resources><build><item objectid=\"1\" transform=\"2 0 0 0 3 0 0 0 4 10 20 30\" printable=\"1\"/></build></model>"
+}
+
+test "single unpainted mesh becomes a binary STL with transforms applied" {
+    let xml = triangle_xml("")
+    let raw = zip_of([EntrySpec { path: "3D/3dmodel.model", data: xml }])?
+    let out = convert_3mf(raw)?
+    assert out.kind == OutputKind.Stl
+    assert out.ext == "stl"
+    assert out.data.len() == 134u64
+    assert std.bytes.load_u32_le(out.data, 80u64) == 1u32
+    // Normal is +Z.
+    assert f32_at(out.data, 84u64) == 0.0f32
+    assert f32_at(out.data, 88u64) == 0.0f32
+    assert f32_at(out.data, 92u64) == 1.0f32
+    // First vertex (0,0,0) -> (10,20,30).
+    assert f32_at(out.data, 96u64) == 10.0f32
+    assert f32_at(out.data, 100u64) == 20.0f32
+    assert f32_at(out.data, 104u64) == 30.0f32
+    // Second vertex (1,0,0) -> (12,20,30).
+    assert f32_at(out.data, 108u64) == 12.0f32
+    assert f32_at(out.data, 112u64) == 20.0f32
+    assert f32_at(out.data, 116u64) == 30.0f32
+    // Third vertex (0,1,0) -> (10,23,30).
+    assert f32_at(out.data, 120u64) == 10.0f32
+    assert f32_at(out.data, 124u64) == 23.0f32
+    assert f32_at(out.data, 128u64) == 30.0f32
+}
+
+test "mirrored transform keeps outward winding" {
+    let xml = "<?xml version=\"1.0\"?><model unit=\"millimeter\"><resources><object id=\"1\" type=\"model\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh></object></resources><build><item objectid=\"1\" transform=\"-1 0 0 0 1 0 0 0 1 0 0 0\"/></build></model>"
+    let raw = zip_of([EntrySpec { path: "3D/3dmodel.model", data: xml }])?
+    let out = convert_3mf(raw)?
+    assert out.kind == OutputKind.Stl
+    // Mirroring X reverses the original triangle, so vertices 1 and 2 swap.
+    assert f32_at(out.data, 84u64) == 0.0f32
+    assert f32_at(out.data, 88u64) == 0.0f32
+    assert f32_at(out.data, 92u64) == 1.0f32
+    assert f32_at(out.data, 96u64) == 0.0f32
+    assert f32_at(out.data, 108u64) == 0.0f32
+    assert f32_at(out.data, 112u64) == 1.0f32
+    assert f32_at(out.data, 120u64) == -1.0f32
+    assert f32_at(out.data, 124u64) == 0.0f32
+}
+
+test "painted single mesh stays a clean 3MF so colors survive" {
+    let xml = triangle_xml("paint_color=\"FFFF0000\"")
+    let raw = zip_of([
+        EntrySpec { path: "3D/3dmodel.model", data: xml },
+        EntrySpec { path: "Metadata/project_settings.config", data: "{\"inherits\":\"Bambu Lab A1\"}" },
+        EntrySpec { path: "Metadata/filament_settings_1.config", data: "{\"filament_type\":\"PLA\"}" },
+    ])?
+    let out = convert_3mf(raw)?
+    assert out.kind == OutputKind.Clean3mf
+    let arc = archive_of(out.data)?
+    assert zip.Archive.find(arc, "Metadata/project_settings.config") is .None
+    assert zip.Archive.find(arc, "Metadata/filament_settings_1.config") is .None
+    let root = zip.Archive.bytes(arc, "3D/3dmodel.model", zip.Options.default())?
+    assert root.to_str()?.contains("paint_color")
+}
+
+test "single component in an external object file resolves and combines transforms" {
+    let root = "<?xml version=\"1.0\"?><model unit=\"millimeter\" xmlns:p=\"http://schemas.microsoft.com/3dmanufacturing/production/2015/06\"><resources><object id=\"20\" type=\"model\"><components><component p:path=\"/3D/Objects/object_1.model\" objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 5 6 7\"/></components></object></resources><build><item objectid=\"20\" transform=\"1 0 0 0 1 0 0 0 1 100 200 300\"/></build></model>"
+    let part = "<?xml version=\"1.0\"?><model unit=\"millimeter\"><resources><object id=\"1\" type=\"model\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh></object></resources><build/></model>"
+    let raw = zip_of([
+        EntrySpec { path: "3D/3dmodel.model", data: root },
+        EntrySpec { path: "3D/Objects/object_1.model", data: part },
+        EntrySpec { path: "Metadata/project_settings.config", data: "{}" },
+    ])?
+    let out = convert_3mf(raw)?
+    assert out.kind == OutputKind.Stl
+    // (0,0,0) -> +component (5,6,7) -> +item (100,200,300) = (105,206,307).
+    assert f32_at(out.data, 96u64) == 105.0f32
+    assert f32_at(out.data, 100u64) == 206.0f32
+    assert f32_at(out.data, 104u64) == 307.0f32
+    // (1,0,0) -> (106,206,307).
+    assert f32_at(out.data, 108u64) == 106.0f32
+}
+
+test "multi-part projects keep separate parts and drop settings" {
+    let root = "<?xml version=\"1.0\"?><model unit=\"millimeter\" xmlns:p=\"http://schemas.microsoft.com/3dmanufacturing/production/2015/06\"><resources><object id=\"20\" type=\"model\"><components><component p:path=\"/3D/Objects/object_1.model\" objectid=\"1\"/><component p:path=\"/3D/Objects/object_1.model\" objectid=\"2\" transform=\"1 0 0 0 1 0 0 0 1 10 0 0\"/></components></object></resources><build><item objectid=\"20\"/></build></model>"
+    let part = "<?xml version=\"1.0\"?><model unit=\"millimeter\"><resources><object id=\"1\" type=\"model\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh></object></resources></model>"
+    let settings = "<?xml version=\"1.0\"?><config><object id=\"20\"><metadata key=\"name\" value=\"x\"/><metadata key=\"extruder\" value=\"1\"/><metadata key=\"locked\" value=\"false\"/><part id=\"1\" subtype=\"normal_part\"><metadata key=\"matrix\" value=\"1 0 0 0 1 0 0 0 1 0 0 0\"/><metadata key=\"source_volume_id\" value=\"0\"/></part></object><plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"filament_map_mode\" value=\"Auto\"/><model_instance><metadata key=\"object_id\" value=\"20\"/><metadata key=\"instance_id\" value=\"0\"/></model_instance></plate></config>"
+    let raw = zip_of([
+        EntrySpec { path: "3D/3dmodel.model", data: root },
+        EntrySpec { path: "3D/Objects/object_1.model", data: part },
+        EntrySpec { path: "Metadata/model_settings.config", data: settings },
+        EntrySpec { path: "Metadata/project_settings.config", data: "{}" },
+        EntrySpec { path: "Metadata/plate_1.gcode", data: "G1 X0" },
+        EntrySpec { path: "Metadata/plate_1.json", data: "{}" },
+    ])?
+    let out = convert_3mf(raw)?
+    assert out.kind == OutputKind.Clean3mf
+    let arc = archive_of(out.data)?
+    assert zip.Archive.find(arc, "Metadata/project_settings.config") is .None
+    assert zip.Archive.find(arc, "Metadata/plate_1.gcode") is .None
+    assert zip.Archive.find(arc, "Metadata/plate_1.json") is .None
+    let cleaned = zip.Archive.bytes(arc, "Metadata/model_settings.config", zip.Options.default())?.to_str()?
+    assert cleaned.contains("source_volume_id")
+    assert cleaned.contains("plater_id")
+    assert cleaned.contains("object_id")
+    assert !cleaned.contains("locked")
+    assert !cleaned.contains("filament_map_mode")
+    assert cleaned.contains("subtype=\"normal_part\"")
+}
+
+test "support blockers force the multi-part path" {
+    let xml = triangle_xml("")
+    let settings = "<config><object id=\"1\"><part id=\"1\" subtype=\"support_blocker\"/></object></config>"
+    let raw = zip_of([
+        EntrySpec { path: "3D/3dmodel.model", data: xml },
+        EntrySpec { path: "Metadata/model_settings.config", data: settings },
+    ])?
+    let out = convert_3mf(raw)?
+    assert out.kind == OutputKind.Clean3mf
+}
+
+test "not a 3MF" {
+    let got = try { let _ = convert_3mf(b"hello")?; "ok" } catch { e => "$e" }
+    assert got.contains("Not3mf")
+}
+
+test "drop_member removes presets and sliced output but keeps model data" {
+    assert drop_member("Metadata/project_settings.config")
+    assert drop_member("metadata/PROJECT_SETTINGS.CONFIG")
+    assert drop_member("Metadata/filament_settings_1.config")
+    assert drop_member("Metadata/process_settings_2.config")
+    assert drop_member("Metadata/machine_settings_1.config")
+    assert drop_member("Metadata/print_profile.config")
+    assert drop_member("Metadata/print_setting_1.config")
+    assert drop_member("Metadata/slice_info.config")
+    assert drop_member("Metadata/plate_1.gcode")
+    assert drop_member("metadata/MODEL_SETTINGS.CONFIG")
+    assert drop_member("Metadata/plate_12.gcode.md5")
+    assert drop_member("Metadata/plate_1.json")
+    assert !drop_member("3D/3dmodel.model")
+    assert !drop_member("3D/Objects/object_1.model")
+    assert !drop_member("Metadata/plate_1.png")
+    assert !drop_member("Metadata/cut_information.xml")
+    assert !drop_member("Auxiliaries/Model Pictures/a.webp")
+}

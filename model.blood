@@ -1,0 +1,734 @@
+namespace orca_bridge
+
+// Geometry extraction for MakerWorld/Bambu Studio 3MF files.
+//
+// A MakerWorld "Open in Bambu Studio" payload is a Bambu Studio project: it carries the
+// creator's printer, filament and process presets alongside the mesh. This module turns
+// that project into either a plain binary STL (one unpainted mesh) or a 3MF with every
+// print preset removed (multi-part, multi-plate or painted models). Neither output can
+// replace the presets already selected in OrcaSlicer.
+
+/// Why a 3MF could not be turned into a clean model.
+@derive(Show, Eq)
+pub enum ConvertError {
+    Not3mf,
+    Zip { detail: str },
+    Xml { detail: str },
+    NoModel,
+    BadMesh { detail: str },
+    BadTransform,
+    Cleanup { detail: str },
+}
+
+/// The kind of file produced by [[convert]].
+@derive(Copy, Show, Eq)
+pub enum OutputKind {
+    Stl,
+    Clean3mf,
+}
+
+/// A cleaned model ready to be written to disk.
+pub struct Converted {
+    pub data: Vec<u8>,
+    pub ext: str,
+    pub kind: OutputKind,
+    pub title: str,
+}
+
+/// 3MF affine transform, stored in the row-vector order used by the 3MF spec:
+/// `x' = x*m0 + y*m3 + z*m6 + m9`, and likewise for y and z.
+@derive(Copy)
+struct Xf {
+    m: [f64; 12],
+}
+
+fn identity() -> Xf {
+    Xf { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] }
+}
+
+/// `a * b` for row vectors: apply `a`, then `b`.
+fn mul(a: Xf, b: Xf) -> Xf {
+    let ma = a.m
+    let mb = b.m
+    let out: [f64; 12] = [0.0; 12]
+    for i in 0..4u64 {
+        for j in 0..3u64 {
+            let v: f64 = 0.0
+            for k in 0..3u64 {
+                v += ma[i * 3u64 + k] * mb[k * 3u64 + j]
+            }
+            if i == 3u64 {
+                v += mb[9u64 + j]
+            }
+            out[i * 3u64 + j] = v
+        }
+    }
+    Xf { m: out }
+}
+
+fn parse_xf(raw: str) -> Xf fails { ConvertError } {
+    let words = raw.split_whitespace()
+    if words.len() != 12u64 {
+        fail ConvertError.BadTransform
+    }
+    let out: [f64; 12] = [0.0; 12]
+    for i in 0..12u64 {
+        out[i] = parse_f64(words[i])?
+    }
+    Xf { m: out }
+}
+
+fn parse_f64(s: str) -> f64 fails { ConvertError } {
+    try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fail ConvertError.BadTransform }
+}
+
+fn parse_u64(s: str) -> u64 fails { ConvertError } {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail ConvertError.BadMesh { detail: "non-numeric mesh index" },
+        std.Overflow { .. } => fail ConvertError.BadMesh { detail: "mesh index overflow" },
+    }
+    v
+}
+
+struct Component {
+    path: str,
+    object_id: str,
+    xf: Xf,
+}
+
+enum ObjectKind {
+    Empty,
+    Mesh { start: u64, end: u64 },
+    Components { parts: Vec<Component> },
+}
+
+struct ObjectDef {
+    id: str,
+    kind: ObjectKind,
+}
+
+struct BuildItem {
+    object_id: str,
+    path: str,
+    xf: Xf,
+    printable: bool,
+}
+
+struct ModelMeta {
+    unit: str,
+    objects: Vec<ObjectDef>,
+    items: Vec<BuildItem>,
+}
+
+fn next_step(mut s: xml.Scanner) -> xml.Step fails { ConvertError } {
+    try { s.next()? } catch { e => fail ConvertError.Xml { detail: "$e" } }
+}
+
+fn attr_str(tok: xml.Token, buf: [u8], name: str) -> str {
+    if tok.attr(buf, name) is .Some(a) {
+        a.value(buf)
+    } else {
+        ""
+    }
+}
+
+fn attr_xf(tok: xml.Token, buf: [u8]) -> Xf fails { ConvertError } {
+    if tok.attr(buf, "transform") is .Some(a) {
+        parse_xf(a.value(buf))?
+    } else {
+        identity()
+    }
+}
+
+/// Parse a 3D model XML file (root `3dmodel.model` or a `3D/Objects/*.model` part file).
+/// Only structure is kept; meshes stay as byte ranges into `xml`.
+fn parse_meta(xml_bytes: [u8]) -> ModelMeta fails { ConvertError } {
+    let s = xml.Scanner.new()
+    s.push(xml_bytes)
+    s.finish()
+    let meta = ModelMeta { unit: "", objects: Vec.new(), items: Vec.new() }
+    let cur = ObjectDef { id: "", kind: ObjectKind.Empty }
+    let cur_parts: Vec<Component> = Vec.new()
+    let cur_has_parts = false
+    let cur_mesh = false
+    let cur_mesh_start: u64 = 0
+    let cur_mesh_end: u64 = 0
+    let in_object = false
+    loop {
+        let step = next_step(mut s)?
+        let tok = match step {
+            .Token { token } => token,
+            .Eof => break,
+            .NeedMore => break,
+        }
+        let buf = s.buffer()
+        let is_open = tok.kind is .StartTag | .EmptyTag
+        if is_open && tok.named(buf, "model") {
+            meta.unit = attr_str(tok, buf, "unit")
+        } else if is_open && tok.named(buf, "object") {
+            let id = attr_str(tok, buf, "id")
+            if tok.kind is .EmptyTag {
+                meta.objects.push(ObjectDef { id, kind: ObjectKind.Empty })
+            } else {
+                cur = ObjectDef { id, kind: ObjectKind.Empty }
+                cur_parts = Vec.new()
+                cur_has_parts = false
+                cur_mesh = false
+                cur_mesh_start = 0
+                cur_mesh_end = 0
+                in_object = true
+            }
+        } else if in_object && is_open && tok.named(buf, "mesh") {
+            if tok.kind is .EmptyTag {
+                cur_mesh = true
+                cur_mesh_start = 0
+                cur_mesh_end = 0
+            } else {
+                cur_mesh = true
+                cur_mesh_start = tok.start
+                cur_mesh_end = 0
+            }
+        } else if in_object && tok.kind is .EndTag && tok.named(buf, "mesh") {
+            cur_mesh_end = tok.end
+        } else if in_object && is_open && tok.named(buf, "component") {
+            let c = Component {
+                path: attr_str(tok, buf, "path"),
+                object_id: attr_str(tok, buf, "objectid"),
+                xf: attr_xf(tok, buf)?,
+            }
+            cur_parts.push(move c)
+            cur_has_parts = true
+        } else if tok.kind is .EndTag && tok.named(buf, "object") && in_object {
+            cur.kind = if cur_has_parts {
+                ObjectKind.Components { parts: move cur_parts }
+            } else if cur_mesh {
+                ObjectKind.Mesh { start: cur_mesh_start, end: cur_mesh_end }
+            } else {
+                ObjectKind.Empty
+            }
+            meta.objects.push(move cur)
+            cur = ObjectDef { id: "", kind: ObjectKind.Empty }
+            cur_parts = Vec.new()
+            cur_has_parts = false
+            cur_mesh = false
+            in_object = false
+        } else if is_open && tok.named(buf, "item") {
+            let printable = if tok.attr(buf, "printable") is .Some(a) {
+                a.value(buf) != "0"
+            } else {
+                true
+            }
+            let item = BuildItem {
+                object_id: attr_str(tok, buf, "objectid"),
+                path: attr_str(tok, buf, "path"),
+                xf: attr_xf(tok, buf)?,
+                printable,
+            }
+            meta.items.push(move item)
+        }
+    }
+    meta
+}
+
+fn object_index(meta: ModelMeta, id: str) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= meta.objects.len() {
+            break .None
+        } else if meta.objects[i].id == id {
+            break .Some(i)
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+/// The mesh bytes and combined transform for the one unpainted mesh in a project, if the
+/// project has exactly one printable build item and that item resolves to a single mesh.
+struct MeshSource {
+    xml_bytes: Vec<u8>,
+    start: u64,
+    end: u64,
+    at: Xf,
+}
+
+fn resolve_member(current: str, path: str) -> str {
+    if path.is_empty() {
+        current
+    } else if path.starts_with("/") {
+        path[1..path.len()].clone()
+    } else if current.contains("/") {
+        let slash = current.rfind("/") ?? 0u64
+        let parent = current[0..slash].clone()
+        std.path.join(parent, path)
+    } else {
+        path.clone()
+    }
+}
+
+fn open_archive(data: [u8]) -> zip.Archive fails { ConvertError } {
+    let opts = zip.Options {
+        max_archive_bytes: 600_000_000u64,
+        max_entry_bytes: 600_000_000u64,
+        max_inflate_bytes: 600_000_000u64,
+        max_inflated_bytes: 2_000_000_000u64,
+    }
+    try { zip.Archive.from_bytes_with(data, opts)? } catch { e => fail ConvertError.Zip { detail: "$e" } }
+}
+
+fn member_bytes(archive: zip.Archive, path: str) -> Option<Vec<u8>> {
+    let opts = zip.Options {
+        max_archive_bytes: 600_000_000u64,
+        max_entry_bytes: 600_000_000u64,
+        max_inflate_bytes: 600_000_000u64,
+        max_inflated_bytes: 2_000_000_000u64,
+    }
+    if zip.Archive.find(archive, path) is .None {
+        return .None
+    }
+    let decoded: Result<Vec<u8>, zip.Error> = try { zip.Archive.bytes(archive, path, opts)? }
+    decoded.ok()
+}
+
+fn single_mesh(
+    archive: zip.Archive,
+    root_xml: [u8],
+    move root_meta: ModelMeta,
+    parts: str,
+) -> Option<MeshSource> fails { ConvertError } {
+    if root_meta.unit != "millimeter" || root_meta.items.len() != 1u64 {
+        return .None
+    }
+    let item = root_meta.items[0]
+    if !item.printable {
+        return .None
+    }
+    let current_path = resolve_member("3D/3dmodel.model", item.path)
+    let current_id = item.object_id.clone()
+    let at = item.xf
+    let current_xml = root_xml.to_vec()
+    let current_meta = root_meta
+
+    loop (depth: u64 = 0) {
+        if depth >= 10u64 {
+            break .None
+        }
+        let idx = object_index(current_meta, current_id) ?? return .None
+        // Re-read only what is needed. `object_index` returns an index; the enum borrow is
+        // matched immediately so no reference into the vector escapes this block.
+        let kind_copy: u8 = match current_meta.objects[idx].kind {
+            .Empty => 0u8,
+            .Mesh { .. } => 1u8,
+            .Components { .. } => 2u8,
+        }
+        if kind_copy == 1u8 {
+            let (start, end) = match current_meta.objects[idx].kind {
+                .Mesh { start, end } => (start, end),
+                _ => (0u64, 0u64),
+            }
+            if end <= start {
+                break .None
+            }
+            let paint = mesh_has_color(current_xml, start, end)?
+            if paint {
+                break .None
+            }
+            break .Some(MeshSource { xml_bytes: move current_xml, start, end, at })
+        }
+        if kind_copy != 2u8 {
+            break .None
+        }
+        let len: u64 = match current_meta.objects[idx].kind {
+            .Components { parts: p } => p.len(),
+            _ => 0u64,
+        }
+        if len != 1u64 {
+            break .None
+        }
+        let (cpath, cid, cxf) = match current_meta.objects[idx].kind {
+            .Components { parts: p } => (p[0].path.clone(), p[0].object_id.clone(), p[0].xf),
+            _ => ("", "", identity()),
+        }
+        current_path = resolve_member(current_path, cpath)
+        at = mul(cxf, at)
+        current_id = cid
+        let xml_bytes = match member_bytes(archive, current_path) {
+            .Some(b) => b,
+            .None => break .None,
+        }
+        let meta = parse_meta(xml_bytes)?
+        if meta.unit != "millimeter" {
+            break .None
+        }
+        current_xml = move xml_bytes
+        current_meta = move meta
+        continue(depth + 1u64)
+    }
+}
+
+fn attr_local_is(a: xml.Attribute, buf: [u8], name: str) -> bool {
+    a.named(buf, name)
+}
+
+/// Parse a `<mesh>...</mesh>` range. Returns the mesh plus whether any triangle carries a
+/// color/material paint attribute (which an STL cannot represent).
+fn parse_mesh(xml_bytes: [u8], start: u64, end: u64) -> (Vec<f64>, Vec<u32>, bool) fails { ConvertError } {
+    let mesh_xml = xml_bytes[start..end]
+    let s = xml.Scanner.new()
+    s.push(mesh_xml)
+    s.finish()
+    let verts: Vec<f64> = Vec.new()
+    let tris: Vec<u32> = Vec.new()
+    let painted = false
+    loop {
+        let step = next_step(mut s)?
+        let tok = match step {
+            .Token { token } => token,
+            .Eof => break,
+            .NeedMore => break,
+        }
+        let buf = s.buffer()
+        if tok.kind is .StartTag | .EmptyTag {
+            if tok.named(buf, "vertex") {
+                let x = attr_f64(tok, buf, "x")?
+                let y = attr_f64(tok, buf, "y")?
+                let z = attr_f64(tok, buf, "z")?
+                if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+                    fail ConvertError.BadMesh { detail: "non-finite mesh coordinate" }
+                }
+                verts.push(x)
+                verts.push(y)
+                verts.push(z)
+            } else if tok.named(buf, "triangle") {
+                let v1 = attr_u64(tok, buf, "v1")?
+                let v2 = attr_u64(tok, buf, "v2")?
+                let v3 = attr_u64(tok, buf, "v3")?
+                tris.push(v1.to_u32())
+                tris.push(v2.to_u32())
+                tris.push(v3.to_u32())
+                let it = tok.attrs(buf)
+                while it.next(buf) is .Some(a) {
+                    if a.named(buf, "paint_color")
+                        || a.named(buf, "mmu_segmentation")
+                        || a.named(buf, "p1")
+                        || a.named(buf, "pid")
+                    {
+                        painted = true
+                    }
+                }
+            }
+        }
+    }
+    if verts.len() == 0u64 || tris.len() == 0u64 || verts.len() % 3u64 != 0u64 || tris.len() % 3u64 != 0u64 {
+        fail ConvertError.BadMesh { detail: "empty or ragged mesh" }
+    }
+    (move verts, move tris, painted)
+}
+
+fn mesh_has_color(xml_bytes: Vec<u8>, start: u64, end: u64) -> bool fails { ConvertError } {
+    // The scanner checks XML well-formedness; the mesh parse below reports the same errors.
+    let s = xml.Scanner.new()
+    s.push(xml_bytes[start..end])
+    s.finish()
+    loop {
+        let step = next_step(mut s)?
+        let tok = match step {
+            .Token { token } => token,
+            .Eof => break,
+            .NeedMore => break,
+        }
+        let buf = s.buffer()
+        if (tok.kind is .StartTag | .EmptyTag) && tok.named(buf, "triangle") {
+            let it = tok.attrs(buf)
+            while it.next(buf) is .Some(a) {
+                if a.named(buf, "paint_color")
+                    || a.named(buf, "mmu_segmentation")
+                    || a.named(buf, "p1")
+                    || a.named(buf, "pid")
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn attr_f64(tok: xml.Token, buf: [u8], name: str) -> f64 fails { ConvertError } {
+    match tok.attr(buf, name) {
+        .Some(a) => {
+            try { std.num.parse_f64(a.value(buf))? } catch {
+                std.Malformed { .. } => fail ConvertError.BadMesh { detail: "non-numeric mesh coordinate" },
+            }
+        },
+        .None => fail ConvertError.BadMesh { detail: "mesh coordinate missing" },
+    }
+}
+
+fn attr_u64(tok: xml.Token, buf: [u8], name: str) -> u64 fails { ConvertError } {
+    match tok.attr(buf, name) {
+        .Some(a) => parse_u64(a.value(buf))?,
+        .None => fail ConvertError.BadMesh { detail: "mesh index missing" },
+    }
+}
+
+fn transformed(x: f64, y: f64, z: f64, m: [f64; 12]) -> (f32, f32, f32) {
+    let ox = x * m[0] + y * m[3] + z * m[6] + m[9]
+    let oy = x * m[1] + y * m[4] + z * m[7] + m[10]
+    let oz = x * m[2] + y * m[5] + z * m[8] + m[11]
+    (ox.to_f32(), oy.to_f32(), oz.to_f32())
+}
+
+fn determinant(m: [f64; 12]) -> f64 {
+    m[0] * (m[4] * m[8] - m[5] * m[7])
+        - m[1] * (m[3] * m[8] - m[5] * m[6])
+        + m[2] * (m[3] * m[7] - m[4] * m[6])
+}
+
+fn push_f32(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Write a binary STL from a mesh and its transform. Mirrored transforms get reversed
+/// triangle winding so the printed normals stay outward.
+fn write_stl(
+    verts: [f64],
+    tris: [u32],
+    at: Xf,
+    painted: bool,
+) -> Vec<u8> fails { ConvertError } {
+    if painted {
+        fail ConvertError.BadMesh { detail: "painted mesh cannot be an STL" }
+    }
+    let m = at.m
+    let count = tris.len() / 3u64
+    let out = std.bytes.Bytes.with_capacity(84u64 + count * 50u64)
+    for _ in 0..80u64 {
+        out.push_byte(0u8)
+    }
+    out.push_u32_le(count.to_u32())
+    let mirrored = determinant(m) < 0.0
+    let vcount = verts.len() / 3u64
+    for i in 0..count {
+        let ia = tris[i * 3u64].to_u64()
+        let ib0 = tris[i * 3u64 + 1u64].to_u64()
+        let ib = if mirrored { tris[i * 3u64 + 2u64].to_u64() } else { ib0 }
+        let ic = if mirrored { ib0 } else { tris[i * 3u64 + 2u64].to_u64() }
+        if ia >= vcount || ib >= vcount || ic >= vcount {
+            fail ConvertError.BadMesh { detail: "triangle index outside vertex table" }
+        }
+        let (ax, ay, az) = transformed(verts[ia * 3u64], verts[ia * 3u64 + 1u64], verts[ia * 3u64 + 2u64], m)
+        let (bx, by, bz) = transformed(verts[ib * 3u64], verts[ib * 3u64 + 1u64], verts[ib * 3u64 + 2u64], m)
+        let (cx, cy, cz) = transformed(verts[ic * 3u64], verts[ic * 3u64 + 1u64], verts[ic * 3u64 + 2u64], m)
+        let ux = (bx.to_f64() - ax.to_f64())
+        let uy = (by.to_f64() - ay.to_f64())
+        let uz = (bz.to_f64() - az.to_f64())
+        let wx = (cx.to_f64() - ax.to_f64())
+        let wy = (cy.to_f64() - ay.to_f64())
+        let wz = (cz.to_f64() - az.to_f64())
+        let nx = uy * wz - uz * wy
+        let ny = uz * wx - ux * wz
+        let nz = ux * wy - uy * wx
+        let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        if len > 0.0 {
+            nx /= len
+            ny /= len
+            nz /= len
+        }
+        push_f32(mut out, nx.to_f32())
+        push_f32(mut out, ny.to_f32())
+        push_f32(mut out, nz.to_f32())
+        push_f32(mut out, ax)
+        push_f32(mut out, ay)
+        push_f32(mut out, az)
+        push_f32(mut out, bx)
+        push_f32(mut out, by)
+        push_f32(mut out, bz)
+        push_f32(mut out, cx)
+        push_f32(mut out, cy)
+        push_f32(mut out, cz)
+        out.push_u16_le(0u16)
+    }
+    out.into_vec()
+}
+
+fn stl_from_source(source: MeshSource) -> Vec<u8> fails { ConvertError } {
+    let (verts, tris, painted) = parse_mesh(source.xml_bytes, source.start, source.end)?
+    write_stl(verts, tris, source.at, painted)?
+}
+
+// ---- Preset removal for multi-part projects ------------------------------------------
+
+/// Files that carry printer, filament, process, per-object settings or sliced results.
+/// Everything else (geometry, part names, transforms, plate membership, thumbnails, paint
+/// data) is kept byte-for-byte so separate parts, colors and plates survive.
+fn drop_member(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    if lower == "metadata/project_settings.config"
+        || lower == "metadata/model_settings.config"
+        || lower == "metadata/print_profile.config"
+        || lower == "metadata/slice_info.config"
+        || lower == "metadata/filament_sequence.json"
+        || lower == "metadata/custom_gcode_per_layer.xml"
+        || lower == "metadata/layer_config_ranges.xml"
+        || lower == "metadata/layer_heights_profile.txt"
+        || lower == "metadata/brim_ear_points.txt"
+    {
+        return true
+    }
+    if !lower.starts_with("metadata/") {
+        return false
+    }
+    let leaf = lower[9u64..lower.len()]
+    if leaf.starts_with("project_settings")
+        || leaf.starts_with("print_setting_")
+        || leaf.starts_with("print_settings_")
+        || leaf.starts_with("process_settings_")
+        || leaf.starts_with("filament_settings_")
+        || leaf.starts_with("filament_setting_")
+        || leaf.starts_with("machine_settings_")
+        || leaf.starts_with("machine_setting_")
+    {
+        return true
+    }
+    if leaf.starts_with("plate_") {
+        if leaf.ends_with(".json")
+            || leaf.ends_with(".gcode")
+            || leaf.ends_with(".gcode.md5")
+            || leaf.ends_with(".gcode.md5.json")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Metadata keys in `model_settings.config` that describe geometry and plate membership.
+/// Print-related keys and per-part UI state are removed.
+fn keep_model_meta(key: str) -> bool {
+    key == "name"
+        || key == "extruder"
+        || key == "matrix"
+        || key.starts_with("source_")
+        || key == "text_info"
+        || key == "part_type"
+        || key == "plater_id"
+        || key == "plater_name"
+        || key == "object_id"
+        || key == "instance_id"
+        || key == "identify_id"
+}
+
+/// Filter `model_settings.config`: keep structure, geometry metadata and plate membership,
+/// drop the rest. XML tokens are copied byte-for-byte so this needs no XML writer.
+fn filter_model_settings(xml_bytes: [u8]) -> Vec<u8> fails { ConvertError } {
+    let s = xml.Scanner.new()
+    s.push(xml_bytes)
+    s.finish()
+    let cap = s.buffered_bytes()
+    let out = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        let step = next_step(mut s)?
+        let tok = match step {
+            .Token { token } => token,
+            .Eof => break,
+            .NeedMore => break,
+        }
+        let buf = s.buffer()
+        let keep = true
+        if tok.kind is .EmptyTag && tok.named(buf, "metadata") {
+            if tok.attr(buf, "key") is .Some(a) {
+                keep = keep_model_meta(a.value(buf))
+            } else {
+                keep = false
+            }
+        }
+        if keep {
+            out.push_bytes(buf[tok.start..tok.end])
+        }
+    }
+    out.into_vec()
+}
+
+/// True when a project contains modifiers or support blockers/enforcers, which need the
+/// multi-part 3MF path even if there is only one printable mesh.
+fn has_special_parts(parts: str) -> bool {
+    let needle = "subtype=\""
+    let at: u64 = 0u64
+    loop {
+        let rest = parts[at..parts.len()]
+        let found = try { rest.find(needle)? } catch { std.NotFound { .. } => std.u64.MAX }
+        if found == std.u64.MAX {
+            break false
+        }
+        let value_at = at + found + needle.len()
+        let rest2 = parts[value_at..parts.len()]
+        if rest2.starts_with("normal_part\"") {
+            at = value_at + 1u64
+            continue
+        }
+        break true
+    }
+}
+
+fn clean_multipart(move archive: zip.Archive, filtered_settings: Option<Vec<u8>>) -> Vec<u8> fails { ConvertError } {
+    let entries = zip.Archive.into_entries(move archive)
+    let out = zip.Archive.new()
+    for e in move entries {
+        if drop_member(e.path) {
+            continue
+        }
+        try { zip.Archive.put_entry(mut out, move e)? } catch {
+            err => fail ConvertError.Cleanup { detail: "$err" },
+        }
+    }
+    if filtered_settings is .Some(settings) {
+        try { zip.Archive.put(mut out, "Metadata/model_settings.config", settings, zip.Method.Stored)? } catch {
+            err => fail ConvertError.Cleanup { detail: "$err" },
+        }
+    }
+    zip.Archive.to_bytes(out)
+}
+
+/// Clean a MakerWorld/Bambu 3MF project. Prefer a plain binary STL when the project has one
+/// unpainted mesh in one build item; otherwise return a 3MF with all print presets removed.
+pub fn convert_3mf(data: [u8]) -> Converted fails { ConvertError } {
+    if data.len() < 4u64 || data[0] != 0x50u8 || data[1] != 0x4bu8 {
+        fail ConvertError.Not3mf
+    }
+    let archive = open_archive(data)?
+    let root_xml = match member_bytes(archive, "3D/3dmodel.model") {
+        .Some(b) => b,
+        .None => fail ConvertError.NoModel,
+    }
+    let meta = parse_meta(root_xml)?
+    let parts_bytes = member_bytes(archive, "Metadata/model_settings.config")
+    let parts_text = ""
+    let filtered_settings: Option<Vec<u8>> = .None
+    if parts_bytes is .Some(pb) {
+        let decoded_parts: Result<str, std.Malformed> = try { pb.to_str()? }
+        parts_text = decoded_parts.unwrap_or("")
+        filtered_settings = .Some(filter_model_settings(pb)?)
+    }
+    let special = has_special_parts(parts_text)
+    let stl_data: Option<Vec<u8>> = if !special {
+        // Root metadata is cheap to inspect; the mesh path only reads deeper part files when
+        // this resolves to one mesh. Any surprise in those files falls back to the clean 3MF
+        // path, which preserves the original geometry bytes.
+        let single_attempt: Result<Option<MeshSource>, ConvertError> = try { single_mesh(archive, root_xml, move meta, parts_text)? }
+        let candidate: Option<MeshSource> = single_attempt.ok() ?? .None
+        match candidate {
+            .Some(source) => {
+                let stl_attempt: Result<Vec<u8>, ConvertError> = try { stl_from_source(source)? }
+                stl_attempt.ok()
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if stl_data is .Some(stl) {
+        return Converted { data: stl, ext: "stl", kind: OutputKind.Stl, title: "" }
+    }
+    let cleaned = clean_multipart(move archive, filtered_settings)?
+    Converted { data: cleaned, ext: "3mf", kind: OutputKind.Clean3mf, title: "" }
+}

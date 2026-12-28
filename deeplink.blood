@@ -1,0 +1,176 @@
+namespace orca_bridge
+
+// Deep links produced by MakerWorld's "Open in Bambu Studio" button.
+//
+// macOS (the path this app registers for):
+//   bambustudioopen://<encodeURIComponent(https://makerworld.bblmw.com/...&name=model.3mf)>
+// Other platforms / older builds:
+//   bambustudio://open?file=<encodeURIComponent(https://...&name=model.3mf)>
+//
+// The signed MakerWorld URL expires within a few minutes, so it is fetched immediately and the
+// appended `name` hint is used only for the local filename.
+
+@derive(Show, Eq)
+pub enum LinkError {
+    Unsupported { detail: str },
+    BadEncoding,
+    UntrustedSource { host: str },
+    MissingUrl,
+}
+
+/// A validated MakerWorld download request decoded from a slicer deep link.
+pub struct Request {
+    pub url: str,
+    pub name: str,
+}
+
+fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10u8
+    } else {
+        b - 'A' + 10u8
+    }
+}
+
+/// Decode `%XX` escapes once, leaving `+` alone (encodeURIComponent does not use it for spaces).
+pub fn percent_decode(s: str) -> str fails { LinkError } {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '%' {
+            if i + 2u64 >= raw.len() || !is_hex(raw[i + 1u64]) || !is_hex(raw[i + 2u64]) {
+                fail LinkError.BadEncoding
+            }
+            out.push_byte(hex_value(raw[i + 1u64]) * 16u8 + hex_value(raw[i + 2u64]))
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => fail LinkError.BadEncoding }
+}
+
+fn allowed_host(host: str) -> bool {
+    host == "makerworld.bblmw.com"
+        || host == "makerworld.bblmw.cn"
+        || host == "public-cdn.bblmw.com"
+        || host == "makerworld.com"
+        || host == "www.makerworld.com"
+        || host == "makerworld.com.cn"
+        || host == "www.makerworld.com.cn"
+}
+
+fn first_delim(s: str) -> u64 {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return i
+        }
+    }
+    s.len()
+}
+
+/// Validate that `url` starts with `https://<allowed-host>/...`.
+fn check_url(url: str) fails { LinkError } {
+    let lower = std.text.ascii_lower_str(url)
+    if !lower.starts_with("https://") {
+        fail LinkError.UntrustedSource { host: "" }
+    }
+    let rest = url[8u64..url.len()]
+    let end = first_delim(rest)
+    let authority = rest[0u64..end].clone()
+    if authority.contains("@") {
+        fail LinkError.UntrustedSource { host: authority }
+    }
+    let host = if authority.ends_with(":443") {
+        authority[0u64..authority.len() - 4u64].clone()
+    } else {
+        authority.clone()
+    }
+    if host.contains(":") || !allowed_host(std.text.ascii_lower_str(host)) {
+        fail LinkError.UntrustedSource { host }
+    }
+}
+
+/// Raw payload after the scheme prefix. Handles the optional slash after `open`.
+fn strip_prefixes(raw: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(raw)
+    let prefixes: [str; 6] = [
+        "bambustudioopen://",
+        "bambustudio://open/?file=",
+        "bambustudio://open?file=",
+        "bambusuite://open?file=",
+        "orcaslicer://open/?file=",
+        "orcaslicer://open?file=",
+    ]
+    for p in prefixes {
+        if lower.starts_with(p) {
+            return .Some(raw[p.len()..raw.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Decode a slicer deep link into a validated download URL and a filename hint.
+pub fn parse_link(raw_input: str) -> Request fails { LinkError } {
+    let raw = raw_input.trim()
+    if raw.is_empty() {
+        fail LinkError.MissingUrl
+    }
+    let lower = std.text.ascii_lower_str(raw)
+    let payload_encoded: str = if lower.starts_with("https://") {
+        // Direct URL accepted for diagnostics and command-line use.
+        raw.clone()
+    } else if lower.starts_with("bambusuite://") {
+        // 2D/laser links carry extra parameters after the encoded URL; keep only `file=`.
+        let rest = match strip_prefixes(raw) {
+            .Some(v) => v,
+            .None => fail LinkError.Unsupported { detail: "unrecognized link scheme" },
+        }
+        let file_end = try { rest.find("&openMode=")? } catch { std.NotFound { .. } => rest.len() }
+        rest[0u64..file_end].clone()
+    } else if strip_prefixes(raw) is .Some(v) {
+        v
+    } else {
+        fail LinkError.Unsupported { detail: "unrecognized link scheme" }
+    }
+
+    let payload = percent_decode(payload_encoded)?
+    let url = payload.clone()
+    let name = ""
+    let at = try { payload.rfind("&name=")? } catch { std.NotFound { .. } => std.u64.MAX }
+    if at != std.u64.MAX {
+        url = payload[0u64..at].clone()
+        name = payload[at + 6u64..payload.len()].clone()
+    }
+    if url.is_empty() {
+        fail LinkError.MissingUrl
+    }
+    check_url(url)?
+    if name.is_empty() {
+        name = default_name_from_url(url)
+    }
+    Request { url, name }
+}
+
+fn default_name_from_url(url: str) -> str {
+    let q = try { url.find("?")? } catch { std.NotFound { .. } => url.len() }
+    let without_query = url[0u64..q]
+    let slash = try { without_query.rfind("/")? } catch { std.NotFound { .. } => std.u64.MAX }
+    let leaf = if slash == std.u64.MAX {
+        without_query
+    } else {
+        without_query[slash + 1u64..without_query.len()]
+    }
+    let trimmed = percent_decode(leaf) ?? ""
+    if trimmed.is_empty() { "MakerWorld model.3mf" } else { trimmed }
+}

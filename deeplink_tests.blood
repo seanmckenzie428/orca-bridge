@@ -1,0 +1,75 @@
+namespace orca_bridge
+
+fn sample_url() -> str {
+    "https://makerworld.bblmw.com/makerworld/model/USa6f5528af08a6d/309763430/instance/5354e9cb.3mf?at=1798412231&exp=1798412531&key=abc&uid=1&version=v1"
+}
+
+test "macOS bambustudioopen link decodes URL and name hint" {
+    let url = sample_url()
+    let raw = "bambustudioopen://https%3A%2F%2Fmakerworld.bblmw.com%2Fmakerworld%2Fmodel%2FUSa6f5528af08a6d%2F309763430%2Finstance%2F5354e9cb.3mf%3Fat%3D1798412231%26exp%3D1798412531%26key%3Dabc%26uid%3D1%26version%3Dv1%26name%3Dkot_do_chleba.3mf"
+    let req = parse_link(raw)?
+    assert req.url == url
+    assert req.name == "kot_do_chleba.3mf"
+}
+
+test "bambustudio file link and open slash variant decode the same" {
+    let encoded = percent_encode_for_test("${sample_url()}&name=Cat%20bread%20clip.3mf")
+    for prefix in ["bambustudio://open?file=", "bambustudio://open/?file=", "BambuStudio://Open?file=", "orcaslicer://open?file="] {
+        let raw = "${prefix}${encoded}"
+        let req = parse_link(raw)?
+        assert req.url == sample_url()
+        assert req.name == "Cat%20bread%20clip.3mf"
+    }
+}
+
+fn percent_encode_for_test(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b / 16u8))
+            out.push_byte(hex_digit(b % 16u8))
+        }
+    }
+    out.into_str() ?? ""
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+test "malformed escape is refused" {
+    let got = try { let _ = parse_link("bambustudioopen://https%3A%2F%2Fmakerworld.bblmw.com%2Fbad%ZZ")?; "ok" } catch { e => "$e" }
+    assert got.contains("BadEncoding")
+}
+
+test "untrusted hosts are refused" {
+    for raw in [
+        "bambustudioopen://https%3A%2F%2Fevil.example%2Fmodel.3mf%3Fname%3Dx.3mf",
+        "bambustudioopen://http%3A%2F%2Fmakerworld.bblmw.com%2Fmodel.3mf%3Fname%3Dx.3mf",
+        "bambustudioopen://https%3A%2F%2Fmakerworld.bblmw.com%40evil.example%2Fmodel.3mf%3Fname%3Dx.3mf",
+        "bambustudioopen://https%3A%2F%2Fmakerworld.bblmw.com%3A8443%2Fmodel.3mf%3Fname%3Dx.3mf",
+    ] {
+        let got = try { let _ = parse_link(raw)?; "ok" } catch { e => "$e" }
+        assert got.contains("UntrustedSource")
+    }
+}
+
+test "unknown schemes and missing URLs are refused" {
+    let a = try { let _ = parse_link("https://example.com/a")?; "ok" } catch { e => "$e" }
+    assert a.contains("UntrustedSource")
+    let b = try { let _ = parse_link("bambu://open?file=x")?; "ok" } catch { e => "$e" }
+    assert b.contains("Unsupported")
+    let c = try { let _ = parse_link("bambustudioopen://")?; "ok" } catch { e => "$e" }
+    assert c.contains("MissingUrl")
+}
+
+test "name defaults to the signed URL leaf" {
+    let raw = "bambustudioopen://https%3A%2F%2Fmakerworld.bblmw.com%2Fmakerworld%2Fmodel%2FABC%2F123%2Finstance%2F5354e9cb.3mf%3Fat%3D1"
+    let req = parse_link(raw)?
+    assert req.name == "5354e9cb.3mf"
+}
