@@ -33,7 +33,7 @@ Or download an archive yourself from the
 
 No administrator/sudo rights are needed. You need OrcaSlicer already installed. macOS is verified
 end-to-end against a live MakerWorld click and OrcaSlicer 2.5.3. Linux and Windows builds,
-conversion tests and installer wiring are exercised in GitHub Actions; launching a real
+conversion tests and installer smoke tests are exercised in GitHub Actions; launching a real
 OrcaSlicer installation there is not part of CI, so treat those two as newly supported.
 
 Uninstall:

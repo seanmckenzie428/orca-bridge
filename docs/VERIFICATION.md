@@ -106,3 +106,37 @@ file** dialog with **Import geometry only** preselected. That dialog belongs to 
 "Ask when relevant" load policy. The cleaned archive contains no printer, filament or process
 preset, so accepting the default cannot replace the user's presets. Single-mesh profiles are
 delivered as STL and bypass that dialog.
+
+## Cross-platform builds and installers
+
+GitHub Actions CI (run `52200271450`) passed `blood check`, `blood lint`, all 21 tests, the binary
+build and the real-fixture conversion on all three runners:
+
+| Runner | Result |
+| --- | --- |
+| macOS arm64 | success |
+| Linux x64 (Ubuntu 24.04) | success |
+| Windows x64 | success |
+
+A later CI run (`52200797066`) added installer smoke tests:
+
+- **Linux x64 — success:** packed the binary as the release tarball, ran `install.sh` with it,
+  verified `~/.local/bin/orca-bridge`, ran it, checked the generated `.desktop` handler contains
+  `x-scheme-handler/bambustudio`, and ran `uninstall.sh` (binary gone).
+- **Windows x64 — success:** zipped `orca-bridge.exe` with `install.ps1`/`uninstall.ps1`, ran
+  `install.ps1` against that archive, verified the installed exe and the
+  `HKCU:\Software\Classes\bambustudio\shell\open\command` registry value, ran the installed exe,
+  then confirmed `uninstall.ps1` removed the handler.
+- **macOS arm64:** the rerun job was not acquired by a hosted runner (GitHub capacity), not a
+  test failure. The earlier macOS CI job and the release dry run both succeeded, and the same
+  installer smoke test was run locally on this Mac: `ORCA_BRIDGE_LOCAL_ARCHIVE=<zip> sh install.sh`
+  installed `~/Applications/OrcaBridge.app`, claimed both schemes, and
+  `~/Applications/OrcaBridge.app/Contents/MacOS/orca-bridge version` printed `OrcaBridge 1.0.0`.
+
+Release workflow dry run `52200410040` (on `main`, before any tag) succeeded for all three
+package jobs. The downloaded artifacts were inspected:
+
+- `OrcaBridge-macOS-arm64.zip`: `OrcaBridge.app` with `Contents/MacOS/orca-bridge` (889,808 bytes)
+  and `Contents/Info.plist`.
+- `OrcaBridge-linux-x64.tar.gz`: single `orca-bridge` ELF 64-bit x86-64 executable.
+- `OrcaBridge-windows-x64.zip`: `orca-bridge.exe` (759,808 bytes), `install.ps1`, `uninstall.ps1`.
