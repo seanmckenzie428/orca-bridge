@@ -124,7 +124,8 @@ jobs:
             if (-not ($names -contains "3D/3dmodel.model")) { throw "3D/3dmodel.model missing" }
           } finally { $zip.Dispose() }
           Compress-Archive -Path build\orca-bridge.exe,install.ps1,uninstall.ps1 -DestinationPath build\OrcaBridge-windows-x64.zip -Force
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -LocalZip (Resolve-Path build\OrcaBridge-windows-x64.zip)
+          $env:ORCA_BRIDGE_LOCAL_ZIP = (Resolve-Path build\OrcaBridge-windows-x64.zip).Path
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installed = Join-Path $env:LOCALAPPDATA "Programs\OrcaBridge\orca-bridge.exe"
           if (-not (Test-Path -LiteralPath $installed)) { throw "installed exe missing" }

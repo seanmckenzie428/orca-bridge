@@ -1,10 +1,10 @@
 # OrcaBridge installer for Windows 10/11 x64.
 # Usage: irm https://raw.githubusercontent.com/seanmckenzie428/orca-bridge/main/install.ps1 | iex
-param(
-    [string]$Version = "latest",
-    [string]$LocalZip = ""
-)
+# Optional environment overrides: ORCA_BRIDGE_VERSION (for example v1.0.0),
+# ORCA_BRIDGE_LOCAL_ZIP (install from a downloaded zip; used by CI).
 $ErrorActionPreference = "Stop"
+$Version = if ($env:ORCA_BRIDGE_VERSION) { $env:ORCA_BRIDGE_VERSION } else { "latest" }
+$LocalZip = if ($env:ORCA_BRIDGE_LOCAL_ZIP) { $env:ORCA_BRIDGE_LOCAL_ZIP } else { "" }
 $Repo = "seanmckenzie428/orca-bridge"
 $Asset = "OrcaBridge-windows-x64.zip"
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\OrcaBridge"
