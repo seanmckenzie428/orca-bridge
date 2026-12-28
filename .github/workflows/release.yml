@@ -95,6 +95,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood --version
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood test
