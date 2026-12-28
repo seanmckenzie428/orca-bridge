@@ -140,3 +140,27 @@ package jobs. The downloaded artifacts were inspected:
   and `Contents/Info.plist`.
 - `OrcaBridge-linux-x64.tar.gz`: single `orca-bridge` ELF 64-bit x86-64 executable.
 - `OrcaBridge-windows-x64.zip`: `orca-bridge.exe` (759,808 bytes), `install.ps1`, `uninstall.ps1`.
+
+## Published release: v1.0.0
+
+Release workflow run `52202717566` succeeded on macOS arm64, Linux x64 and Windows x64, and the
+publish job created
+[`v1.0.0`](https://github.com/seanmckenzie428/orca-bridge/releases/tag/v1.0.0) with:
+
+| Asset | Size | SHA-256 |
+| --- | ---: | --- |
+| `OrcaBridge-macOS-arm64.zip` | 430,560 B | `96b61362d98bae1c008cd79f887bcc62f1e211c19fff0e535c1c151117d48bc8` |
+| `OrcaBridge-linux-x64.tar.gz` | 439,254 B | `9ca4f3b430e5d60eae83aa793a1dc773f6a6bc41ce4416050b54fd5d6afe8f7b` |
+| `OrcaBridge-windows-x64.zip` | 396,907 B | `ab1400dc26fb52d35d9b1de57958946eadb64d3bfc2dface905db41558a4818e` |
+
+The documented public macOS/Linux install one-liner was run verbatim on this Mac:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/seanmckenzie428/orca-bridge/main/install.sh | sh
+```
+
+It downloaded the latest release asset, installed `~/Applications/OrcaBridge.app`, claimed both
+schemes, and the installed binary printed `OrcaBridge 1.0.0` with an ad-hoc signature for
+`com.orcabridge.app`. A freshly fetched signed MakerWorld deep link was then sent through
+LaunchServices to that release build with `ORCA_BRIDGE_DRY_RUN=1`; the log showed receive → clean
+(3,342,688 bytes) → dry-run complete in 0.61 s with no leftover process.
