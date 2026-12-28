@@ -35,7 +35,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld curl unzip
+          sudo apt-get install -y -qq clang lld curl unzip xdg-utils desktop-file-utils
 
       - name: Install LLVM if missing (Windows)
         if: runner.os == 'Windows'
@@ -79,6 +79,23 @@ jobs:
           "build/${{ matrix.exe }}" convert tests/fixtures/live_cat.3mf build/cleaned.3mf
           unzip -tq build/cleaned.3mf | tail -1
           ! unzip -l build/cleaned.3mf | grep -q 'Metadata/project_settings.config'
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            mkdir -p build/OrcaBridge.app/Contents/MacOS
+            cp "build/${{ matrix.exe }}" build/OrcaBridge.app/Contents/MacOS/orca-bridge
+            cp Resources/Info.plist build/OrcaBridge.app/Contents/Info.plist
+            codesign --force --deep --sign - build/OrcaBridge.app
+            ditto -c -k --keepParent build/OrcaBridge.app /tmp/OrcaBridge-macOS-arm64.zip
+            ORCA_BRIDGE_LOCAL_ARCHIVE=/tmp/OrcaBridge-macOS-arm64.zip sh install.sh
+            "$HOME/Applications/OrcaBridge.app/Contents/MacOS/orca-bridge" version
+            sh uninstall.sh
+          else
+            tar -czf /tmp/OrcaBridge-linux-x64.tar.gz -C build orca-bridge
+            ORCA_BRIDGE_LOCAL_ARCHIVE=/tmp/OrcaBridge-linux-x64.tar.gz sh install.sh
+            "$HOME/.local/bin/orca-bridge" version
+            grep -q 'x-scheme-handler/bambustudio' "$HOME/.local/share/applications/orca-bridge.desktop"
+            sh uninstall.sh
+            test ! -e "$HOME/.local/bin/orca-bridge"
+          fi
 
       - name: Check, lint, test, build (Windows)
         if: runner.os == 'Windows'
@@ -105,4 +122,15 @@ jobs:
             if ($names -contains "Metadata/project_settings.config") { throw "project_settings.config survived" }
             if (-not ($names -contains "3D/3dmodel.model")) { throw "3D/3dmodel.model missing" }
           } finally { $zip.Dispose() }
-          Write-Host "Windows binary and converter OK"
+          Compress-Archive -Path build\orca-bridge.exe,install.ps1,uninstall.ps1 -DestinationPath build\OrcaBridge-windows-x64.zip -Force
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -LocalZip (Resolve-Path build\OrcaBridge-windows-x64.zip)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installed = Join-Path $env:LOCALAPPDATA "Programs\OrcaBridge\orca-bridge.exe"
+          if (-not (Test-Path -LiteralPath $installed)) { throw "installed exe missing" }
+          $cmd = (Get-ItemProperty "HKCU:\Software\Classes\bambustudio\shell\open\command")."(default)"
+          if ($cmd -notmatch "orca-bridge\.exe") { throw "registry handler missing: $cmd" }
+          & $installed version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
+          if (Test-Path "HKCU:\Software\Classes\bambustudio") { throw "registry handler survived uninstall" }
+          Write-Host "Windows binary, converter and installer OK"
