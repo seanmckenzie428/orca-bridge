@@ -106,7 +106,8 @@ jobs:
           blood build orca_bridge.main -o dist\package\orca-bridge.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ".\dist\package\orca-bridge.exe" version
-          & ".\dist\package\orca-bridge.exe" convert tests\fixtures\live_cat.3mf dist\package\cleaned.3mf
+          $cleaned = Join-Path (Get-Location) "dist\package\cleaned.3mf"
+          & ".\dist\package\orca-bridge.exe" convert tests\fixtures\live_cat.3mf $cleaned
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item install.ps1, uninstall.ps1 dist\package\
           Compress-Archive -Path dist\package\orca-bridge.exe,dist\package\install.ps1,dist\package\uninstall.ps1 -DestinationPath "${{ matrix.asset }}" -Force

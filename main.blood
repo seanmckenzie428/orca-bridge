@@ -531,8 +531,12 @@ fn run_convert_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     }
     let input = args[1]
     let output = args[2]
+    // Resolve against the process working directory. Windows atomic writes need an absolute
+    // destination; it also makes the printed output path unambiguous.
+    let input_abs = std.path.resolve(input) ?? input
+    let output_abs = std.path.resolve(output) ?? output
     let result: str = try {
-        let data = read_file(input, "read input file")?
+        let data = read_file(input_abs, "read input file")?
         let bytes = if is_plain_stl(data) {
             data
         } else {
@@ -543,7 +547,7 @@ fn run_convert_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             log_line("local convert -> $kind")
             converted.data
         }
-        write_file(output, bytes, "write output file")?
+        write_file(output_abs, bytes, "write output file")?
         "ok ${bytes.len()}"
     } catch {
         e => {
@@ -552,7 +556,7 @@ fn run_convert_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         }
     }
     if result.starts_with("ok ") {
-        std.sys.Stdio.write_out("wrote $output (${result[3u64..result.len()]})\n") ?? ()
+        std.sys.Stdio.write_out("wrote $output_abs (${result[3u64..result.len()]})\n") ?? ()
         0u8
     } else {
         1u8
