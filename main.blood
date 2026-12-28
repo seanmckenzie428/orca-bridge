@@ -324,7 +324,7 @@ fn find_orca() -> str needs { std.sys.Env, std.sys.Fs } fails { BridgeError } {
     let h = home_dir()
     let candidates: Vec<str> = Vec.new()
     if is_macos() {
-        candidates.push("/Applications/OrcaSlicer.app".clone())
+        candidates.push("/Applications/OrcaSlicer.app")
         candidates.push(std.path.join(h, "Applications/OrcaSlicer.app"))
     } else if is_windows() {
         let pf = env_or("ProgramFiles", "C:\\Program Files")
@@ -339,11 +339,11 @@ fn find_orca() -> str needs { std.sys.Env, std.sys.Fs } fails { BridgeError } {
         if std.sys.which("orca-slicer", .BinaryOnly) is .Some(p) {
             candidates.push(p)
         }
-        candidates.push("/usr/bin/orca-slicer".clone())
-        candidates.push("/usr/local/bin/orca-slicer".clone())
-        candidates.push("/opt/orca-slicer/bin/orca-slicer".clone())
-        candidates.push("/opt/OrcaSlicer/bin/orca-slicer".clone())
-        candidates.push("/var/lib/flatpak/exports/bin/io.github.orcaslicer.OrcaSlicer".clone())
+        candidates.push("/usr/bin/orca-slicer")
+        candidates.push("/usr/local/bin/orca-slicer")
+        candidates.push("/opt/orca-slicer/bin/orca-slicer")
+        candidates.push("/opt/OrcaSlicer/bin/orca-slicer")
+        candidates.push("/var/lib/flatpak/exports/bin/io.github.orcaslicer.OrcaSlicer")
     }
     if first_existing(move candidates) is .Some(found) {
         return found
